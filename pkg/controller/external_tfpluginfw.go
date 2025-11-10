@@ -109,6 +109,43 @@ type terraformPluginFrameworkExternalClient struct {
 	resourceTerraformConfigValue tftypes.Value
 }
 
+func getFrameworkExtendedParameters(ctx context.Context, tr resource.Terraformed, externalName string, cfg *config.Resource, ts terraform.Setup, initParamsMerged bool, kube client.Client, fwResSchema rschema.Schema) (map[string]any, error) { //nolint:gocyclo // easier to follow as a unit
+	params, err := tr.GetMergedParameters(initParamsMerged)
+	if err != nil {
+		return nil, errors.Wrap(err, "cannot get merged parameters")
+	}
+	params, err = cfg.ApplyTFConversions(params, config.ToTerraform)
+	if err != nil {
+		return nil, errors.Wrap(err, "cannot apply tf conversions")
+	}
+	if err = resource.GetSensitiveParameters(ctx, &APISecretClient{kube: kube}, tr, params, tr.GetConnectionDetailsMapping()); err != nil {
+		return nil, errors.Wrap(err, "cannot store sensitive parameters into params")
+	}
+	cfg.ExternalName.SetIdentifierArgumentFn(params, externalName)
+	if cfg.TerraformConfigurationInjector != nil {
+		m, err := getJSONMap(tr)
+		if err != nil {
+			return nil, errors.Wrap(err, "cannot get JSON map for the managed resource's spec.forProvider value")
+		}
+		if err := cfg.TerraformConfigurationInjector(m, params); err != nil {
+			return nil, errors.Wrap(err, "cannot invoke the configured TerraformConfigurationInjector")
+		}
+	}
+
+	// ID is not necessarily part of the TF framework resources
+	// inject it only if it exists in the schema
+	if _, ok := fwResSchema.Attributes["id"]; ok {
+		tfID, err := cfg.ExternalName.GetIDFn(ctx, externalName, params, ts.Map())
+		if err != nil {
+			return nil, errors.Wrap(err, "cannot get ID")
+		}
+		params["id"] = tfID
+	}
+
+	return params, nil
+}
+
+
 // Connect makes sure the underlying client is ready to issue requests to the
 // provider API.
 func (c *TerraformPluginFrameworkConnector) Connect(ctx context.Context, mg xpresource.Managed) (managed.ExternalClient, error) { //nolint:gocyclo
@@ -252,7 +289,33 @@ func (c *TerraformPluginFrameworkConnector) getResourceConfigTerraformValue(ctx 
 		return tftypes.Value{}, errors.Wrap(err, "cannot construct TF value for resource config")
 	}
 
-	return tfConfigValue, nil
+	// remove any computed + not-optional (read-only) attribute from resource config
+	// we might still need them at `params` for prior state reconstruction in initial reads,
+	// however, they should not exist in the final resource config value sent to TF layer.
+	// currently read-only params can end up in the `params` via getFrameworkExtendedParameters:
+	// - externalname.SetIdentifierArgumentFn might set some computed identifiers
+	// - externalname.GetIDFn, id is mostly read-only
+	tfConfigValueClean, err := tftypes.Transform(tfConfigValue, func(path *tftypes.AttributePath, v tftypes.Value) (tftypes.Value, error) {
+		if !v.IsKnown() || v.IsNull() {
+			return v, nil
+		}
+		attr, err := sch.AttributeAtTerraformPath(ctx, path)
+		if err != nil || attr == nil {
+			// Not an attribute, could be an element or attribute of a complex type
+			// we can safely ignore them
+			return v, nil //nolint:nilerr // intentional per above explanation
+		}
+		if attr.IsComputed() && !attr.IsOptional() {
+			// nullify the value with its own type
+			return tftypes.NewValue(v.Type(), nil), nil
+		}
+		// no-op
+		return v, nil
+	})
+	if err != nil {
+		return tftypes.Value{}, errors.Wrap(err, "cannot remove read-only attributes from resource config")
+	}
+	return tfConfigValueClean, nil
 }
 
 // Filter diffs that have unknown plan values, which correspond to
