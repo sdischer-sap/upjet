@@ -802,7 +802,7 @@ func getFatalDiagnostics(diags []*tfprotov5.Diagnostic) error {
 func protov5DynamicValueFromMap(data map[string]any, terraformType tftypes.Type) (*tfprotov5.DynamicValue, error) {
 	jsonBytes, err := json.Marshal(data)
 	if err != nil {
-		return nil, err
+		return nil, errors.Wrap(err, "cannot construct TF value from raw map")
 	}
 
 	tfValue, err := tftypes.ValueFromJSONWithOpts(jsonBytes, terraformType, tftypes.ValueFromJSONOpts{IgnoreUndefinedAttributes: true})
