@@ -399,11 +399,8 @@ func (n *terraformPluginFrameworkExternalClient) Observe(ctx context.Context, mg
 	}
 
 	if fatalDiags := getFatalDiagnostics(readResponse.Diagnostics); fatalDiags != nil {
-		if !isResourceNotFoundDiags {
-			n.opTracker.ResetReconstructedFrameworkTFState()
-			return managed.ExternalObservation{}, errors.Wrap(fatalDiags, "read resource request failed")
-		}
-		n.logger.Debug("TF ReadResource returned error diagnostics, but XP resource was configured to treat them as `Resource not exists`. Skipping", "skippedDiags", fatalDiags)
+		n.opTracker.ResetReconstructedFrameworkTFState()
+		return managed.ExternalObservation{}, errors.Wrap(fatalDiags, "read resource request failed")
 	}
 
 	tfStateValue, err := readResponse.NewState.Unmarshal(n.resourceValueTerraformType)
